@@ -1,0 +1,4 @@
+mediapipe
+opencv-python
+panda3d
+panda3d-gltf

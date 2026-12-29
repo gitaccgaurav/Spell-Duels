@@ -4,7 +4,8 @@ import random
 
 import cv2
 import numpy as np
-from panda3d.core import CardMaker, ColorBlendAttrib, LineSegs, Texture
+from panda3d.core import (CardMaker, ColorBlendAttrib, Geom, GeomNode, GeomTriangles,
+                          GeomVertexData, GeomVertexFormat, GeomVertexWriter, Texture)
 
 S = 512
 C = (S // 2, S // 2)
@@ -135,6 +136,37 @@ class Particles:
         self.live = alive
 
 
+def ribbon(parent, points, width, colour):
+    """A thick glowing line with soft edges, built from triangles.
+
+    Used instead of line thickness, which many Macs ignore.
+    Points are (x, y, z); the ribbon faces the camera along the y axis.
+    """
+    data = GeomVertexData("ribbon", GeomVertexFormat.getV3c4(), Geom.UHStatic)
+    vertex, tint = GeomVertexWriter(data, "vertex"), GeomVertexWriter(data, "color")
+    pts = np.asarray(points, dtype=float)
+    heading = np.gradient(pts, axis=0)
+    side = np.column_stack([-heading[:, 2], np.zeros(len(pts)), heading[:, 0]])
+    side /= np.maximum(np.linalg.norm(side, axis=1, keepdims=True), 1e-9)
+    r, g, b = colour[:3]
+    alpha = colour[3] if len(colour) > 3 else 1.0
+    for p, n in zip(pts, side):
+        for offset, a in ((-0.5, 0), (0, alpha), (0.5, 0)):
+            vertex.addData3(*(p + n * width * offset))
+            tint.addData4(r, g, b, a)
+    triangles = GeomTriangles(Geom.UHStatic)
+    for i in range(len(pts) - 1):
+        for strip in (0, 1):
+            a, b2 = i * 3 + strip, (i + 1) * 3 + strip
+            triangles.addVertices(a, a + 1, b2)
+            triangles.addVertices(a + 1, b2 + 1, b2)
+    geom = Geom(data)
+    geom.addPrimitive(triangles)
+    node = GeomNode("ribbon")
+    node.addGeom(geom)
+    return glowing(parent.attachNewNode(node))
+
+
 def lightning(parent, top, bottom):
     """One random jagged bolt. Call every frame so it crackles."""
     path = [top]
@@ -143,12 +175,6 @@ def lightning(parent, top, bottom):
         path.append(tuple(a + (b - a) * f + random.uniform(-0.5, 0.5) for a, b in zip(top, bottom)))
     path.append(bottom)
     root = parent.attachNewNode("bolt")
-    lines = LineSegs()
-    for offset, width, colour in ((0, 9, (0.3, 0.5, 1, 0.6)), (0.04, 4, (1, 1, 1, 1)), (-0.04, 4, (0.7, 0.9, 1, 1))):
-        lines.setThickness(width)
-        lines.setColor(*colour)
-        lines.moveTo(path[0][0] + offset, path[0][1], path[0][2])
-        for p in path[1:]:
-            lines.drawTo(p[0] + offset, p[1], p[2])
-    root.attachNewNode(lines.create())
-    return glowing(root)
+    ribbon(root, path, 0.9, (0.3, 0.5, 1, 0.8))
+    ribbon(root, path, 0.25, (1, 1, 1, 1))
+    return root

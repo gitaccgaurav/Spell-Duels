@@ -1,7 +1,8 @@
-"""Spell Duel v1.0: walk the ancient temple and duel its monsters.
+"""Spell Duel v1.1: walk the ancient temple and duel its monsters.
 
-Draw a W or M for lightning, a circle for a shield.
-Keys: R restart, M mute, B glow on/off, 1 shield, 2 lightning (testing), Esc quit.
+Circle = shield, W or M = lightning, triangle = fire,
+infinity = water (heals), spiral = black hole.
+Keys: R restart, M mute, B glow, 7/8/9 easy/normal/hard, 1-5 cast (testing), Esc quit.
 """
 import math
 import time
@@ -13,15 +14,17 @@ from direct.gui.DirectGui import DirectFrame
 from direct.gui.OnscreenImage import OnscreenImage
 from direct.gui.OnscreenText import OnscreenText
 from direct.showbase.ShowBase import ShowBase
-from panda3d.core import (AntialiasAttrib, Filename, LineSegs, Texture, TextNode,
-                          TransparencyAttrib, loadPrcFileData)
+from panda3d.core import (AntialiasAttrib, Filename, Texture, TextNode,
+                          loadPrcFileData)
 
 import sounds
-from magic import Particles, SpellCircle, circle_textures, lightning
+from magic import Particles, SpellCircle, circle_textures, lightning, ribbon
 from pen import Pen, smooth_line
-from recognizer import recognise
-from rules import CHARGE_TIME, FLIGHT_TIME, MONSTERS, WALK_TIME, Game
+from recognizer import SHAPES, normalise, recognise
+from rules import CHARGE_TIME, FLIGHT_TIME, MONSTERS, SPELLS, WALK_TIME, Game
+from spell_fx import SpellEffects
 from tracker import Tracker
+from trail import Trail
 from world import SPACING, World
 
 MODEL = Path(__file__).with_name("hand_landmarker.task")
@@ -49,7 +52,10 @@ class SpellDuel(ShowBase):
         self.ground = [SpellCircle(self.render, circle_textures(m[5], i), m[4])
                        for i, m in enumerate(MONSTERS)]
         self.shield = SpellCircle(self.render, circle_textures(6, 99), (0.25, 0.65, 1))
+        self.spell_fx = SpellEffects(self, self.particles)
         self.build_hud()
+        self.trail = Trail(self.aspect2d)
+        self.difficulty = "Normal"
         self.load_sounds()
         self.filters = CommonFilters(self.win, self.cam)
         self.bloom = False
@@ -60,8 +66,10 @@ class SpellDuel(ShowBase):
         self.accept("r", self.new_game)
         self.accept("m", self.mute)
         self.accept("b", self.toggle_bloom)
-        self.accept("1", self.cast, ["circle"])
-        self.accept("2", self.cast, ["zigzag"])
+        for key, shape in enumerate(SPELLS, 1):
+            self.accept(str(key), self.cast, [shape])
+        for key, name in (("7", "Easy"), ("8", "Normal"), ("9", "Hard")):
+            self.accept(key, self.set_difficulty, [name])
         self.exitFunc = self.tracker.close
         self.game = None
         self.seen = 0
@@ -85,7 +93,7 @@ class SpellDuel(ShowBase):
         self.enemy_bar = bar(self.aspect2d, -0.35, 0.85, (0.85, 0.15, 0.2, 1))
         self.message = text((0, -0.84), 0.07)
         self.banner = text((0, 0.3), 0.17)
-        text((0, -0.95), 0.038).setText("Pinch to draw  |  W or M = lightning  |  Circle = shield  |  R restart  M mute  B glow  Esc quit")
+        text((0, -0.95), 0.038).setText("Pinch to draw  |  R restart  M mute  B glow  7 Easy  8 Normal  9 Hard  Esc quit")
         self.flash = DirectFrame(parent=self.render2d, frameColor=(1, 0, 0, 0), frameSize=(-1, 1, -1, 1))
         self.webcam = Texture()
         self.webcam.setup2dTexture(640, 480, Texture.T_unsigned_byte, Texture.F_rgb8)
@@ -93,7 +101,27 @@ class SpellDuel(ShowBase):
         self.webcam_size = (640, 480)
         DirectFrame(parent=self.a2dTopRight, frameColor=(0.8, 0.6, 0.2, 1), frameSize=(-0.69, -0.03, -0.53, -0.03))
         OnscreenImage(image=self.webcam, parent=self.a2dTopRight, pos=(-0.36, 0, -0.28), scale=(0.32, 1, 0.24))
-        self.trail = None
+        self.build_spell_list()
+
+    def build_spell_list(self):
+        """Left side panel: each spell's shape, name and cooldown."""
+        self.slots = {}
+        for i, (shape, (name, hint, _, colour)) in enumerate(SPELLS.items()):
+            z = -0.34 - i * 0.2
+            DirectFrame(parent=self.a2dTopLeft, frameColor=(0, 0, 0, 0.55),
+                        frameSize=(0.04, 0.66, z - 0.09, z + 0.09))
+            icon = normalise(SHAPES[shape][0])
+            ribbon(self.a2dTopLeft, [(0.14 + x * 0.12, 0, z - y * 0.12) for x, y in icon],
+                   0.022, colour)
+            OnscreenText(f"{name}\n{hint}", parent=self.a2dTopLeft, pos=(0.24, z + 0.01),
+                         scale=0.042, fg=(*colour, 1), shadow=(0, 0, 0, 1), align=TextNode.ALeft)
+            self.slots[shape] = OnscreenText("", parent=self.a2dTopLeft, pos=(0.6, z - 0.02),
+                                             scale=0.06, fg=(1, 1, 1, 1), shadow=(0, 0, 0, 1),
+                                             mayChange=True)
+
+    def set_difficulty(self, name):
+        self.difficulty = name
+        self.new_game()
 
     def load_sounds(self):
         sounds.make_all()
@@ -120,7 +148,8 @@ class SpellDuel(ShowBase):
 
     def new_game(self):
         now = time.monotonic()
-        self.game, self.pen = Game(now), Pen()
+        self.game, self.pen = Game(now, self.difficulty), Pen()
+        self.spell_fx.clear()
         self.bolt_until = self.shake_until = self.flash_until = 0
         self.bolt = None
         self.hero_y = 0
@@ -130,7 +159,7 @@ class SpellDuel(ShowBase):
         self.sfx["music"].play()
 
     def cast(self, spell):
-        self.game.cast(spell, time.monotonic())
+        return self.game.cast(spell, time.monotonic())
 
     def quit(self):
         self.userExit()
@@ -159,38 +188,22 @@ class SpellDuel(ShowBase):
         self.webcam.setRamImage(np.flipud(frame).tobytes())
         stroke = self.pen.update(gap, position, taken)
         if stroke is not None:
-            self.cast(recognise(stroke)[0])
-        self.draw_trail()
+            shape = recognise(stroke)[0]
+            colour = SPELLS[shape][3] if self.cast(shape) else (0.45, 0.45, 0.5)
+            self.trail.cast(self.screen(smooth_line(stroke)), colour, time.monotonic())
 
-    def draw_trail(self):
-        """The line you are drawing, shown large over the whole screen."""
-        if self.trail:
-            self.trail.removeNode()
-            self.trail = None
-        if self.pen.point is None:
-            return
+    def screen(self, points):
+        """Camera pixels to screen positions, large over the whole window."""
         w, h = self.webcam_size
+        return [((x - w / 2) * 2 / h, 1 - y * 2 / h) for x, y in points]
 
-        def screen(p):
-            return ((p[0] - w / 2) * 2 / h, 0, 1 - p[1] * 2 / h)
-
-        lines = LineSegs()
-        if self.pen.drawing and len(self.pen.stroke) > 1:
-            points = smooth_line(self.pen.stroke + [self.pen.point])
-            for width, colour in ((14, (0.6, 0, 0.8, 0.6)), (4, (1, 0.85, 1, 1))):
-                lines.setThickness(width)
-                lines.setColor(*colour)
-                lines.moveTo(*screen(points[0]))
-                for p in points[1:]:
-                    lines.drawTo(*screen(p))
-        lines.setThickness(3)
-        lines.setColor(*((1, 0.6, 0, 1) if self.pen.erasing else (0, 1, 0.4, 1) if self.pen.drawing else (1, 0.3, 0.3, 1)))
-        x, _, z = screen(self.pen.point)
-        for i in range(17):
-            a = i * math.tau / 16
-            (lines.moveTo if i == 0 else lines.drawTo)(x + 0.025 * math.cos(a), 0, z + 0.025 * math.sin(a))
-        self.trail = self.aspect2d.attachNewNode(lines.create())
-        self.trail.setTransparency(TransparencyAttrib.MAlpha)
+    def draw_trail(self, now, dt):
+        pen = self.pen
+        tip = self.screen([pen.point])[0] if pen.point is not None else None
+        points = []
+        if pen.drawing and len(pen.stroke) > 1:
+            points = self.screen(smooth_line(pen.stroke + [pen.point]))
+        self.trail.update(points, tip, pen.drawing, pen.erasing, now, dt)
 
     def positions(self):
         monster = self.world.monsters[self.game.index]
@@ -215,15 +228,19 @@ class SpellDuel(ShowBase):
         elif event == "launch":
             world.play(monster, "Spellcast_Shoot", then="Idle")
             self.play_sound("launch")
-        elif event == "shield":
-            world.play(hero, "Spellcast_Raise", then="Idle")
-            self.play_sound("shield")
-        elif event == "lightning":
-            world.play(hero, "Spellcast_Shoot", then="Idle")
-            self.bolt_until = self.shake_until = now + 0.45
-            self.particles.emit(chest, (0.6, 0.8, 1), 50, 7, 0.9, 0.45)
-            self.play_sound("lightning")
+        elif event in SPELLS:
+            world.play(hero, "Spellcast_Raise" if event == "circle" else "Spellcast_Shoot", then="Idle")
+            self.spell_fx.start(event, now)
+            self.play_sound({"circle": "shield", "zigzag": "lightning", "triangle": "fire",
+                             "infinity": "water", "spiral": "blackhole"}[event])
+            if event == "zigzag":
+                self.bolt_until = self.shake_until = now + 0.45
+                self.particles.emit(chest, (0.6, 0.8, 1), 50, 7, 0.9, 0.45)
+            if event == "spiral":
+                world.play(monster, "Hit_B", then="Idle")
+        elif event == "enemy_hit":
             self.play_sound("enemy_hit")
+            self.shake_until = max(self.shake_until, now + 0.15)
             if self.game.phase != "charge":
                 world.play(monster, "Hit_A", then="Idle")
         elif event == "fizzle":
@@ -277,7 +294,7 @@ class SpellDuel(ShowBase):
             circle.root.hide()
             ground.root.hide()
         circle, ground = self.circles[game.index], self.ground[game.index]
-        phase = getattr(game, "phase", "wait") if game.state == "fight" else None
+        phase = game.phase if game.state == "fight" else None
         world.magic.setColor((0, 0, 0, 1))
         if phase in ("charge", "flight"):
             left = game.next_attack - now
@@ -315,16 +332,21 @@ class SpellDuel(ShowBase):
             world.magic.setColor((1.5, 2, 3.5, 1))
         if game.state == "dying":
             self.particles.emit((chest[0], chest[1], 0.3), colour, 2, 1.5, 1.6, 0.35, -2)
+        self.spell_fx.update(now, shield_pos, chest)
         self.particles.update(dt)
+        self.draw_trail(now, dt)
 
     def draw_hud(self, now):
         game = self.game
         name, _, health = game.monster[:3]
-        self.player_text.setText(f"Wizard  {game.player}")
+        self.player_text.setText(f"Wizard  {game.player}   {game.difficulty}")
         self.player_bar.setSx(max(game.player / 100, 0.001))
         self.enemy_text.setText(f"{name}   ({game.index + 1} of {len(MONSTERS)})")
         self.enemy_bar.setSx(max(game.enemy / health, 0.001))
         self.message.setText(game.message)
+        for shape, label in self.slots.items():
+            left = game.cooldown(shape, now) if game.state == "fight" else 0
+            label.setText(f"{math.ceil(left)}" if left else "")
         banner = {"won": "VICTORY", "lost": "DEFEATED"}.get(game.state, "")
         if game.state == "walk" and now - game.since > 2:
             banner = name

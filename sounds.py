@@ -70,6 +70,9 @@ def recipes():
         "hurt": fade(drum(40, 0.7) + 0.5 * sweep(220, 70, 0.7) + 0.4 * noise(0.7, 20), decay=4),
         "enemy_dead": fade(sweep(600, 40, 2.0) * (1 + 0.6 * tone(9, 2.0)) + noise(2.0, 30), 0.02, 3),
         "fizzle": fade(noise(0.4, 3) * 0.6 + sweep(300, 100, 0.4), decay=5),
+        "fire": fade(noise(1.6, 6) * (1 + 0.7 * tone(23, 1.6)) + 0.6 * sweep(220, 60, 1.6), 0.08, 3),
+        "water": fade(noise(1.4, 25) * (1 + tone(6, 1.4)) + 0.5 * sweep(300, 900, 1.4) * tone(11, 1.4), 0.2, 3),
+        "blackhole": fade(sweep(160, 28, 2.6) * (1 + 0.8 * sweep(4, 26, 2.6)) + 0.6 * noise(2.6, 60), 0.6, 1.5),
         "victory": np.concatenate([fade(tone(f, s) + 0.5 * tone(f * 2, s) + 0.3 * tone(f * 3, s), decay=2)
                                    for f, s in ((294, .25), (370, .25), (440, .25), (587, 1.4))]),
         "defeat": np.concatenate([fade(tone(f, s) + 0.4 * tone(f / 2, s), 0.03, 2)

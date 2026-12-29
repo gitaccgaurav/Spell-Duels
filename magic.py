@@ -5,7 +5,8 @@ import random
 import cv2
 import numpy as np
 from panda3d.core import (CardMaker, ColorBlendAttrib, Geom, GeomNode, GeomTriangles,
-                          GeomVertexData, GeomVertexFormat, GeomVertexWriter, Texture)
+                          GeomVertexArrayFormat, GeomVertexData, GeomVertexFormat,
+                          InternalName, OmniBoundingVolume, Texture)
 
 S = 512
 C = (S // 2, S // 2)
@@ -105,35 +106,110 @@ class SpellCircle:
         self.layers[1].setR(-now * 70)
 
 
+def vertex_format():
+    """Position, colour and texture coordinate as plain floats (9 per vertex)."""
+    array = GeomVertexArrayFormat()
+    array.addColumn(InternalName.getVertex(), 3, Geom.NTFloat32, Geom.CPoint)
+    array.addColumn(InternalName.getColor(), 4, Geom.NTFloat32, Geom.CColor)
+    array.addColumn(InternalName.getTexcoord(), 2, Geom.NTFloat32, Geom.CTexcoord)
+    return GeomVertexFormat.registerFormat(GeomVertexFormat(array))
+
+
+FORMAT = vertex_format()
+
+
+class Mesh:
+    """Triangles filled straight from numpy arrays, which is fast."""
+
+    def __init__(self, parent, name="mesh"):
+        self.data = GeomVertexData(name, FORMAT, Geom.UHDynamic)
+        self.triangles = GeomTriangles(Geom.UHDynamic)
+        self.triangles.setIndexType(Geom.NTUint32)
+        self.geom = Geom(self.data)
+        self.geom.addPrimitive(self.triangles)
+        node = GeomNode(name)
+        node.addGeom(self.geom)
+        node.setBounds(OmniBoundingVolume())  # never skip drawing it
+        node.setFinal(True)
+        self.node = parent.attachNewNode(node)
+        self.index_count = -1
+
+    def set(self, vertices, indices):
+        """vertices: (N, 9) float array. indices: flat integer array."""
+        data = self.geom.modifyVertexData()
+        data.setNumRows(len(vertices))
+        if len(vertices):
+            memoryview(data.modifyArray(0)).cast("B")[:] = np.ascontiguousarray(vertices, np.float32).tobytes()
+        if len(indices) != self.index_count or len(indices) == 0:
+            array = self.geom.modifyPrimitive(0).modifyVertices()
+            array.setNumRows(len(indices))
+            if len(indices):
+                memoryview(array).cast("B")[:] = np.ascontiguousarray(indices, np.uint32).tobytes()
+            self.index_count = len(indices)
+
+
+def grid_indices(rows, cols):
+    """Triangle indices joining a rows x cols sheet of vertices."""
+    i = (np.arange(rows - 1)[:, None] * cols + np.arange(cols - 1)).ravel()
+    return np.column_stack([i, i + 1, i + cols, i + 1, i + cols + 1, i + cols]).ravel()
+
+
 class Particles:
-    def __init__(self, parent):
-        self.parent, self.texture, self.live = parent, glow_texture(), []
+    """All sparks live in one mesh, so hundreds cost about the same as one."""
+    LIMIT = 700
+
+    def __init__(self, parent, flat=False):
+        self.flat = flat  # True for the 2D screen layer
+        self.mesh = Mesh(parent, "particles")
+        self.mesh.node.setTexture(glow_texture())
+        glowing(self.mesh.node)
+        self.live = []  # [position, velocity, age, life, size, gravity, colour]
+        quad = np.arange(self.LIMIT)[:, None] * 4
+        self.indices = (quad + [0, 1, 2, 0, 2, 3]).ravel()
 
     def emit(self, pos, colour, count=1, speed=3.0, life=0.8, size=0.3, gravity=4.0):
-        for _ in range(count):
-            if len(self.live) > 260:
-                return
-            node = card(self.parent, self.texture)
-            node.setBillboardPointEye()
-            node.setPos(*pos)
-            node.setColor(*colour, 1)
+        for _ in range(min(count, self.LIMIT - len(self.live))):
             v = [random.gauss(0, 1) for _ in range(3)]
+            if self.flat:
+                v[1] = 0
             k = speed * random.uniform(0.3, 1) / max(math.hypot(*v), 1e-6)
-            self.live.append([node, [c * k for c in v], 0.0, life * random.uniform(0.5, 1), size, gravity])
+            self.live.append([list(pos), [c * k for c in v], 0.0,
+                              life * random.uniform(0.5, 1), size, gravity, colour[:3]])
 
-    def update(self, dt):
+    def aim(self, start, target, colour, life, size):
+        """One spark that flies from start to target."""
+        if len(self.live) < self.LIMIT:
+            velocity = [(b - a) / life for a, b in zip(start, target)]
+            self.live.append([list(start), velocity, 0.0, life, size, 0, colour])
+
+    def update(self, dt, camera=None):
         alive = []
         for p in self.live:
-            node, v, age, life, size, gravity = p
-            p[2] = age = age + dt
-            if age >= life:
-                node.removeNode()
-                continue
-            v[2] -= gravity * dt
-            node.setPos(node.getPos() + (v[0] * dt, v[1] * dt, v[2] * dt))
-            node.setScale(size * (1 - age / life) + 0.02)
-            alive.append(p)
+            p[2] += dt
+            if p[2] < p[3]:
+                p[1][2] -= p[5] * dt
+                for i in range(3):
+                    p[0][i] += p[1][i] * dt
+                alive.append(p)
         self.live = alive
+        n = len(alive)
+        if not n:
+            self.mesh.set(np.zeros((0, 9)), self.indices[:0])
+            return
+        if camera is None:
+            right, up = np.array([1, 0, 0]), np.array([0, 0, 1])
+        else:
+            parent = self.mesh.node.getParent()
+            right = np.array(parent.getRelativeVector(camera, (1, 0, 0)))
+            up = np.array(parent.getRelativeVector(camera, (0, 0, 1)))
+        pos = np.array([p[0] for p in alive])
+        size = np.array([p[4] * (1 - p[2] / p[3]) + 0.02 for p in alive]) / 2
+        corners = np.array([-right - up, right - up, right + up, -right + up])
+        out = np.ones((n, 4, 9), np.float32)
+        out[:, :, :3] = pos[:, None, :] + corners[None] * size[:, None, None]
+        out[:, :, 3:6] = np.array([p[6] for p in alive])[:, None, :]
+        out[:, :, 7:9] = [(0, 0), (1, 0), (1, 1), (0, 1)]
+        self.mesh.set(out.reshape(-1, 9), self.indices[:n * 6])
 
 
 def ribbon(parent, points, width, colour):
@@ -142,29 +218,18 @@ def ribbon(parent, points, width, colour):
     Used instead of line thickness, which many Macs ignore.
     Points are (x, y, z); the ribbon faces the camera along the y axis.
     """
-    data = GeomVertexData("ribbon", GeomVertexFormat.getV3c4(), Geom.UHStatic)
-    vertex, tint = GeomVertexWriter(data, "vertex"), GeomVertexWriter(data, "color")
     pts = np.asarray(points, dtype=float)
     heading = np.gradient(pts, axis=0)
     side = np.column_stack([-heading[:, 2], np.zeros(len(pts)), heading[:, 0]])
     side /= np.maximum(np.linalg.norm(side, axis=1, keepdims=True), 1e-9)
-    r, g, b = colour[:3]
-    alpha = colour[3] if len(colour) > 3 else 1.0
-    for p, n in zip(pts, side):
-        for offset, a in ((-0.5, 0), (0, alpha), (0.5, 0)):
-            vertex.addData3(*(p + n * width * offset))
-            tint.addData4(r, g, b, a)
-    triangles = GeomTriangles(Geom.UHStatic)
-    for i in range(len(pts) - 1):
-        for strip in (0, 1):
-            a, b2 = i * 3 + strip, (i + 1) * 3 + strip
-            triangles.addVertices(a, a + 1, b2)
-            triangles.addVertices(a + 1, b2 + 1, b2)
-    geom = Geom(data)
-    geom.addPrimitive(triangles)
-    node = GeomNode("ribbon")
-    node.addGeom(geom)
-    return glowing(parent.attachNewNode(node))
+    offsets = np.array([-0.5, 0, 0.5])
+    out = np.zeros((len(pts), 3, 9), np.float32)
+    out[:, :, :3] = pts[:, None, :] + side[:, None, :] * offsets[None, :, None] * width
+    out[:, :, 3:6] = colour[:3]
+    out[:, 1, 6] = colour[3] if len(colour) > 3 else 1.0  # soft edges
+    mesh = Mesh(parent, "ribbon")
+    mesh.set(out.reshape(-1, 9), grid_indices(len(pts), 3))
+    return glowing(mesh.node)
 
 
 def lightning(parent, top, bottom):
